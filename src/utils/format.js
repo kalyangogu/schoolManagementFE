@@ -30,5 +30,5 @@ export const isValidPhone = (v) => /^\d{10}$/.test(v);
 export const isValidEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || '').trim());
 
 // Adjust to whatever rule the backend enforces.
-export const PASSWORD_MIN = 6;
+export const PASSWORD_MIN = 8;
 export const isValidPassword = (v) => String(v || '').length >= PASSWORD_MIN;

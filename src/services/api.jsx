@@ -1,18 +1,31 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // The ONE place the app talks to the backend.
 //  • Screens only ever call `api.<module>.<action>(args)`.
-//  • While EXPO_PUBLIC_USE_MOCK is not "false", every call is answered from mockDb.js.
-//  • When the backend is ready: set EXPO_PUBLIC_USE_MOCK=false, set EXPO_PUBLIC_API_URL,
-//    and fix the paths/shapes below. Nothing else in the app has to change.
+//  • A call is either LIVE (sent to the backend) or MOCK (answered from mockDb.js). See isLive() below.
+//  • Go live one module at a time: add its path to EXPO_PUBLIC_LIVE in .env.
+//    Nothing else in the app has to change.
 // ─────────────────────────────────────────────────────────────────────────────
 import { db, uid } from './mockDb';
-import { SECURITY_QUESTIONS } from '../config/securityQuestions';
+import { SECURITY_QUESTIONS, SECURITY_QUESTION_COUNT } from '../config/securityQuestions';
+import { activeSchool } from '../config/schools';
+import { PASSWORD_MIN } from '../utils/format';
 
 const BASE_URL = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:4000/api';
-export const USE_MOCK = process.env.EXPO_PUBLIC_USE_MOCK !== 'false';
+
+// Which calls go to the real backend?
+//   EXPO_PUBLIC_LIVE=/auth/login,/students,/classes   only these paths are live; everything else stays on mock data
+//   (no EXPO_PUBLIC_LIVE)  EXPO_PUBLIC_USE_MOCK=false  everything is live;  otherwise everything is mock
+const LIVE = (process.env.EXPO_PUBLIC_LIVE || '').split(',').map((x) => x.trim()).filter(Boolean);
+const isLive = (path) => (LIVE.length ? LIVE.some((p) => path === p || path.startsWith(`${p}/`)) : process.env.EXPO_PUBLIC_USE_MOCK === 'false');
+// Used by the login screens to decide whether to show the "Demo: ..." hints
+export const USE_MOCK = !isLive('/auth/login');
 
 let authToken = null;
 export const setAuthToken = (token) => { authToken = token; };
+
+// Called when the server says our token is no longer valid (e.g. the 15 minute access token expired).
+let onUnauthorized = null;
+export const setUnauthorizedHandler = (fn) => { onUnauthorized = fn; };
 
 export class ApiError extends Error {
   constructor(message, status) { super(message); this.status = status; }
@@ -20,21 +33,67 @@ export class ApiError extends Error {
 
 const wait = (ms = 300) => new Promise((r) => setTimeout(r, ms));
 
-async function request(method, path, { params, body } = {}) {
-  const qs = params
-    ? '?' + Object.entries(params)
-        .filter(([, v]) => v !== undefined && v !== null && v !== '')
-        .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
-        .join('&')
-    : '';
+// ── Keeping the user logged in ──────────────────────────────────────────────
+// The access token lasts about 15 minutes. When the server answers 401 we silently trade the refresh token for a
+// new pair and repeat the request, so the user never notices. Only if that fails do we log them out.
+let refreshToken = null;
+export const setRefreshToken = (token) => { refreshToken = token; };
+
+let onTokensRefreshed = null; // lets AuthContext save the new tokens
+export const setTokensHandler = (fn) => { onTokensRefreshed = fn; };
+
+// Only ONE refresh runs at a time. If three requests get a 401 together they all wait for the same refresh:
+// the server treats a refresh token used twice as stolen, and would end the session.
+let refreshing = null;
+function refreshSession() {
+  if (!refreshToken) return Promise.resolve(false);
+  if (!refreshing) {
+    refreshing = (async () => {
+      try {
+        const res = await fetch(`${BASE_URL}${PATHS.refresh}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ refreshToken }) });
+        if (!res.ok) return false;
+        const json = await res.json();
+        const data = json && json.data !== undefined ? json.data : json;
+        if (!data || !data.accessToken || !data.refreshToken) return false;
+        authToken = data.accessToken;
+        refreshToken = data.refreshToken;
+        if (onTokensRefreshed) onTokensRefreshed({ token: authToken, refreshToken });
+        return true;
+      } catch (e) {
+        return false;
+      } finally {
+        refreshing = null;
+      }
+    })();
+  }
+  return refreshing;
+}
+
+async function request(method, path, { params, body, retried } = {}) {
+  const pairs = Object.entries(params || {})
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+  const qs = pairs.length ? `?${pairs.join('&')}` : '';
   const isForm = typeof FormData !== 'undefined' && body instanceof FormData;
-  const res = await fetch(`${BASE_URL}${path}${qs}`, {
-    method,
-    headers: { ...(isForm ? {} : { 'Content-Type': 'application/json' }), ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}) },
-    body: body ? (isForm ? body : JSON.stringify(body)) : undefined,
-  });
+  const tokenUsed = authToken;
+  let res;
+  try {
+    res = await fetch(`${BASE_URL}${path}${qs}`, {
+      method,
+      headers: { ...(isForm ? {} : { 'Content-Type': 'application/json' }), ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}) },
+      body: body ? (isForm ? body : JSON.stringify(body)) : undefined,
+    });
+  } catch (e) {
+    const where = typeof __DEV__ !== 'undefined' && __DEV__ ? ` (${BASE_URL})` : '';
+    throw new ApiError(`Cannot reach the server${where}. Check your connection.`, 0);
+  }
   let json = null;
   try { json = await res.json(); } catch (e) { /* empty body */ }
+  // 401 = our access token was refused. Try once to get a new one (or reuse one another request already got).
+  if (res.status === 401 && authToken && !retried) {
+    if ((authToken !== tokenUsed) || (await refreshSession())) return request(method, path, { params, body, retried: true });
+  }
+  if (res.status === 401 && authToken && onUnauthorized) onUnauthorized();
   if (!res.ok) throw new ApiError((json && json.message) || `Request failed (${res.status})`, res.status);
   return json && json.data !== undefined ? json.data : json;
 }
@@ -43,8 +102,8 @@ async function request(method, path, { params, body } = {}) {
 // toBody(args) lets the request body use the backend's field names while screens keep clean ones.
 function endpoint(method, path, mock, toBody) {
   return async (args = {}) => {
-    if (USE_MOCK) { await wait(); return mock(args); }
     const p = typeof path === 'function' ? path(args) : path;
+    if (!isLive(p)) { await wait(); return mock(args); }
     return request(method, p, method === 'GET' ? { params: args } : { body: toBody ? toBody(args) : args });
   };
 }
@@ -100,61 +159,116 @@ function staffMonth({ teacherId, year, month }) {
 // ─────────────────────────────────────────────────────────────────────────────
 const PATHS = {
   login: '/auth/login',
+  refresh: '/auth/refresh',
+  logout: '/auth/logout',
+  changePassword: '/auth/change-password',
   sendOtp: '/auth/send-otp',
   verifyOtp: '/auth/verify-otp',
-  forgotRequest: '/auth/forgot-password/request',      // staff + parent
-  forgotReset: '/auth/forgot-password/reset',          // staff + parent
+  forgotRequest: '/auth/forgot-password/request',      // staff + parent (OTP)
+  forgotReset: '/auth/forgot-password/reset',          // staff + parent (OTP)
   studentSetQuestions: '/auth/student/security-questions',
   studentVerify: '/auth/student/forgot-password/verify',
   studentReset: '/auth/student/forgot-password/reset',
   adminReset: '/auth/admin/reset-password',            // needs the user.update permission
 };
 
-// Request bodies. The FIELD NAMES here are guesses: they live in auth.service on the backend.
+// Request bodies, matching auth.service on the backend.
 const BODY = {
-  login: ({ account, identifier, password }) => ({ identifier, password, userType: account }),
+  // schoolCode tells the backend WHICH school's user list to search (each school's app build sends its own)
+  login: ({ identifier, password }) => ({ schoolCode: activeSchool.id, identifier, password }),
+  logout: ({ refreshToken: token }) => ({ refreshToken: token }),
+  changePassword: ({ currentPassword, newPassword }) => ({ currentPassword, newPassword }),
   sendOtp: ({ identifier }) => ({ identifier }),
   verifyOtp: ({ identifier, otp }) => ({ identifier, otp }),
   forgotRequest: ({ identifier }) => ({ identifier }),
   forgotReset: ({ identifier, code, newPassword }) => ({ identifier, otp: code, newPassword }),
-  studentSetQuestions: ({ admissionNumber, answers }) => ({ admissionNumber, answers }),
-  studentVerify: ({ admissionNumber, answers }) => ({ admissionNumber, answers }),
-  studentReset: ({ admissionNumber, resetToken, newPassword }) => ({ admissionNumber, resetToken, newPassword }),
-  adminReset: ({ userId, newPassword }) => ({ userId, newPassword }),
+  studentSetQuestions: ({ loginId, answers }) => ({ loginId, answers }),          // answers: [{ key, answer }] x3
+  studentVerify: ({ loginId, answers }) => ({ loginId, answers }),
+  studentReset: ({ loginId, answers, newPassword }) => ({ loginId, answers, newPassword }), // re-sends the answers
+  adminReset: ({ userId, loginId, newPassword }) => ({ userId, loginId, newPassword }),     // userId OR loginId
 };
 
-const RECOVERY_UNAVAILABLE = 'We could not start a reset for this account. If you never set security questions, please ask your school admin to reset your password.';
-const ROLE_ALIASES = { ADMIN: 'SCHOOL_ADMIN', SCHOOLADMIN: 'SCHOOL_ADMIN', PRINCIPAL: 'SCHOOL_ADMIN' };
+const ROLE_ALIASES = { ADMIN: 'SCHOOL_ADMIN', SCHOOLADMIN: 'SCHOOL_ADMIN', PRINCIPAL: 'SCHOOL_ADMIN', GUARDIAN: 'PARENT' };
 const normRole = (r) => { const k = String(r || '').toUpperCase().replace(/[\s-]+/g, '_'); return ROLE_ALIASES[k] || k; };
-const normAnswer = (a) => String(a || '').trim().toLowerCase();
+const roleName = (r) => (r && typeof r === 'object' ? r.name || r.code || r.key || r.slug : null); // plain ids carry no name
+const FALLBACK_ROLE = { STUDENT: 'STUDENT', PARENT: 'PARENT', STAFF: 'TEACHER' };
 
-// Turns whatever the backend returns into { token, profiles: [{ id, name, role }] }.
-export function normalizeSession(res) {
-  const token = res && (res.token || res.accessToken || res.access_token);
-  let profiles = res && res.profiles;
-  if (!profiles && res && res.user) profiles = [{ id: res.user.id, name: res.user.name || res.user.fullName || 'User', role: res.user.role }];
-  if (!token || !profiles || profiles.length === 0) throw new Error('Unexpected login response from the server');
-  return { token, profiles: profiles.map((p) => ({ ...p, id: String(p.id), role: normRole(p.role) })) };
+// Backend login/verify-otp response: { accessToken, refreshToken, user, roles }.
+// The app wants { token, profiles: [{ id, name, role }] }, one profile per role the user holds.
+export function normalizeSession(res, hintAccount) {
+  const token = res && (res.accessToken || res.token || res.access_token);
+  if (!token) throw new Error('Unexpected login response from the server');
+  const user = res.user || {};
+  const name = user.name || user.fullName || [user.firstName, user.lastName].filter(Boolean).join(' ') || user.loginId || 'User';
+  const found = (res.roles || user.roles || []).map(roleName).filter(Boolean).map(normRole);
+  const roles = found.length ? Array.from(new Set(found)) : [FALLBACK_ROLE[hintAccount] || 'TEACHER'];
+  const uid = String(user.id || user._id || user.loginId || 'me');
+  return { token, refreshToken: res.refreshToken, loginId: user.loginId, profiles: roles.map((r) => ({ id: `${uid}:${r}`, name, role: r })) };
 }
 
-// ── mock-only helpers ───────────────────────────────────────────────────────
+// ── mock-only helpers (mimic the backend's rules and messages) ──────────────
 const idKey = (v) => String(v || '').trim().toLowerCase();
-const findUser = (account, identifier) => db.users.find((u) => u.account === account && u.loginIds.includes(idKey(identifier)));
-const findAnyUser = (identifier) => db.users.find((u) => u.loginIds.includes(idKey(identifier)));
-const mockSession = (u) => { db.currentUserId = u.id; return { token: `mock-${u.id}`, profiles: u.profiles }; };
-const checkPassword = (pw) => { if (String(pw || '').length < 6) throw new Error('Password must be at least 6 characters'); };
+const normAnswer = (a) => String(a == null ? '' : a).trim().toLowerCase();
+const fail = (message, status = 400) => new ApiError(message, status);
+const findUser = (identifier) => db.users.find((u) => u.loginIds.includes(idKey(identifier)));
+const checkPassword = (pw) => { if (String(pw || '').length < PASSWORD_MIN) throw fail(`Password must be at least ${PASSWORD_MIN} characters`); };
 
-const loginCall = endpoint('POST', PATHS.login, ({ account, identifier, password }) => {
-  if (!identifier || !identifier.trim() || !password) throw new Error('Enter your ID and password');
-  const u = findUser(account, identifier);
-  if (!u || u.password !== password) throw new Error('Invalid ID or password');
+// What the real backend returns after a successful login / OTP verification.
+const mockSession = (u) => ({
+  accessToken: `mock-${u.id}`,
+  refreshToken: 'mock-refresh',
+  user: { id: u.id, name: u.name, loginId: u.loginIds[0] },
+  roles: u.roles.map((name) => ({ name })),
+});
+
+function otpUser(identifier) {
+  if (!identifier || !String(identifier).trim()) throw fail('Identifier is required');
+  const u = findUser(identifier);
+  if (!u) throw fail('User not found', 404);
+  if (u.account === 'STUDENT') throw fail('Students must use ID and password login', 403);
+  return u;
+}
+
+function studentUser(loginId) {
+  if (!loginId) throw fail('loginId is required');
+  const u = findUser(loginId);
+  if (!u) throw fail('Student not found', 404);
+  if (u.account !== 'STUDENT') throw fail('This account is not linked to a student profile. Please contact admin.', 403);
+  return u;
+}
+
+function checkAnswerShape(answers) {
+  if (!Array.isArray(answers) || answers.length !== SECURITY_QUESTION_COUNT) throw fail(`Exactly ${SECURITY_QUESTION_COUNT} security answers are required`);
+  const seen = new Set();
+  answers.forEach((a) => {
+    if (!a || !a.key || !a.answer) throw fail('Each answer must include a key and answer value');
+    if (!SECURITY_QUESTIONS.some((q) => q.key === a.key)) throw fail(`Invalid security question key: ${a.key}`);
+    if (seen.has(a.key)) throw fail(`Security question ${a.key} is duplicated`);
+    seen.add(a.key);
+  });
+}
+
+function checkStudentAnswers(u, answers) {
+  checkAnswerShape(answers);
+  if (u.security.length < SECURITY_QUESTION_COUNT) throw fail('Student security questions are not configured yet. Contact admin.');
+  answers.forEach((a) => {
+    const saved = u.security.find((x) => x.key === a.key);
+    if (!saved) throw fail(`Security question ${a.key} was not set for this student`);
+    if (saved.answer !== normAnswer(a.answer)) throw fail('One or more security answers are incorrect', 401);
+  });
+}
+
+const loginCall = endpoint('POST', PATHS.login, ({ identifier, password }) => {
+  if (!identifier || !password) throw fail('ID and password are required');
+  const u = findUser(identifier);
+  if (!u || u.password !== password) throw fail('Invalid ID or password', 401);
   return mockSession(u);
 }, BODY.login);
 
 const verifyOtpCall = endpoint('POST', PATHS.verifyOtp, ({ identifier, otp }) => {
-  if (otp !== '123456') throw new Error('That code is not correct. Demo code is 123456');
-  const u = findAnyUser(identifier);
-  if (!u) throw new Error('No account found for that email or mobile number');
+  if (!identifier || !otp) throw fail('Identifier and OTP are required');
+  const u = otpUser(identifier);
+  if (otp !== '123456') throw fail('Invalid or expired OTP');
   return mockSession(u);
 }, BODY.verifyOtp);
 
@@ -163,59 +277,66 @@ const match = (text, q) => !q || text.toLowerCase().includes(q.toLowerCase());
 export const api = {
   // ── Auth ───────────────────────────────────────────────────────────────────
   auth: {
-    // account = STUDENT | STAFF | PARENT. identifier = admission no. / email or user ID / email.
-    login: async (args) => normalizeSession(await loginCall(args)),
+    // `account` (STUDENT | STAFF | PARENT) is only a UI hint; the backend finds the user from `identifier`.
+    login: async (args) => normalizeSession(await loginCall(args), args.account),
 
-    sendOtp: endpoint('POST', PATHS.sendOtp, ({ identifier }) => {
-      if (!identifier || !identifier.trim()) throw new Error('Enter your email or mobile number');
-      return { sent: true };
-    }, BODY.sendOtp),
+    // Staff / parent OTP (students are rejected by the backend)
+    sendOtp: endpoint('POST', PATHS.sendOtp, ({ identifier }) => { otpUser(identifier); return { message: 'OTP sent successfully' }; }, BODY.sendOtp),
     verifyOtp: async (args) => normalizeSession(await verifyOtpCall(args)),
 
-    // Forgot password: STAFF + PARENT → a code is sent, then they set a new password
-    forgotRequest: endpoint('POST', PATHS.forgotRequest, ({ identifier }) => {
-      if (!identifier || !identifier.trim()) throw new Error('Enter your email or user ID');
-      return { sent: true }; // same answer whether or not the account exists
-    }, BODY.forgotRequest),
+    // End this device's session on the server (the app also forgets its tokens)
+    logout: endpoint('POST', PATHS.logout, () => ({ message: 'Logged out' }), BODY.logout),
+
+    // The logged-in user changes their own password. The server then ends every session, so the app logs out.
+    changePassword: endpoint('POST', PATHS.changePassword, ({ currentPassword, newPassword }) => {
+      if (!currentPassword) throw fail('Current password is required');
+      const u = db.users.find((x) => x.password === currentPassword); // sample data only: we cannot tell who is logged in
+      if (!u) throw fail('Your current password is not correct');
+      checkPassword(newPassword);
+      if (newPassword === currentPassword) throw fail('New password must be different from the current one');
+      u.password = newPassword;
+      return { message: 'Password changed. Please log in again.' };
+    }, BODY.changePassword),
+
+    // Forgot password for staff + parent: OTP to email/mobile, then a new password
+    forgotRequest: endpoint('POST', PATHS.forgotRequest, ({ identifier }) => { otpUser(identifier); return { message: 'OTP sent successfully' }; }, BODY.forgotRequest),
     forgotReset: endpoint('POST', PATHS.forgotReset, ({ identifier, code, newPassword }) => {
-      const u = findAnyUser(identifier);
-      if (!u || u.account === 'STUDENT' || code !== '123456') throw new Error('That code is not correct or has expired');
+      if (!identifier || !code || !newPassword) throw fail('Identifier, OTP and new password are required');
+      const u = otpUser(identifier);
+      if (code !== '123456') throw fail('Invalid or expired OTP');
       checkPassword(newPassword);
       u.password = newPassword;
-      return { reset: true };
+      return { message: 'Password reset successful' };
     }, BODY.forgotReset),
 
-    // Students: security questions (set once while logged in, used to recover)
-    studentSetSecurityQuestions: endpoint('POST', PATHS.studentSetQuestions, ({ admissionNumber, answers }) => {
-      const u = findUser('STUDENT', admissionNumber);
-      if (!u) throw new Error('Student not found');
-      if (answers.length !== SECURITY_QUESTIONS.length || answers.some((a) => normAnswer(a.answer).length < 2)) throw new Error('Please answer every question');
-      u.security = answers.map((a) => ({ questionId: a.questionId, answer: normAnswer(a.answer) }));
-      return { saved: true };
+    // Students: pick 3 of the 6 questions once, answer them again to recover
+    studentSetSecurityQuestions: endpoint('POST', PATHS.studentSetQuestions, ({ loginId, answers }) => {
+      const u = studentUser(loginId);
+      checkAnswerShape(answers);
+      u.security = answers.map((a) => ({ key: a.key, answer: normAnswer(a.answer) }));
+      return { message: 'Student security questions saved successfully', count: u.security.length };
     }, BODY.studentSetQuestions),
-    studentVerifyAnswers: endpoint('POST', PATHS.studentVerify, ({ admissionNumber, answers }) => {
-      const u = findUser('STUDENT', admissionNumber);
-      if (!u || u.security.length === 0) throw new Error(RECOVERY_UNAVAILABLE);
-      const ok = u.security.every((x) => { const g = answers.find((a) => a.questionId === x.questionId); return g && normAnswer(g.answer) === x.answer; });
-      if (!ok) throw new Error('One or more answers are not correct');
-      const token = `reset-${uid()}`;
-      db.resetTokens[token] = u.id;
-      return { resetToken: token };
+    studentVerifyAnswers: endpoint('POST', PATHS.studentVerify, ({ loginId, answers }) => {
+      checkStudentAnswers(studentUser(loginId), answers);
+      return { message: 'Security answers verified successfully' };
     }, BODY.studentVerify),
-    studentResetPassword: endpoint('POST', PATHS.studentReset, ({ admissionNumber, resetToken, newPassword }) => {
-      const u = findUser('STUDENT', admissionNumber);
-      if (!u || db.resetTokens[resetToken] !== u.id) throw new Error('This reset session has expired. Please start again.');
+    studentResetPassword: endpoint('POST', PATHS.studentReset, ({ loginId, answers, newPassword }) => {
+      if (!loginId || !newPassword) throw fail('loginId and newPassword are required');
+      const u = studentUser(loginId);
+      checkStudentAnswers(u, answers);
       checkPassword(newPassword);
       u.password = newPassword;
-      delete db.resetTokens[resetToken];
-      return { reset: true };
+      u.security = []; // the backend clears the questions after a reset
+      return { message: 'Student password reset successful' };
     }, BODY.studentReset),
 
-    // School admin sets a new password for another user
-    adminResetPassword: endpoint('POST', PATHS.adminReset, ({ userId, newPassword }) => {
-      if (!userId) throw new Error('Choose a user');
+    // School admin sets a new password for anyone (also clears their security questions)
+    adminResetPassword: endpoint('POST', PATHS.adminReset, ({ userId, loginId, newPassword }) => {
+      if (!newPassword) throw fail('newPassword is required');
       checkPassword(newPassword);
-      return { reset: true };
+      const u = db.users.find((x) => (userId && x.id === String(userId)) || (loginId && x.loginIds.includes(idKey(loginId))));
+      if (u) { u.password = newPassword; u.security = []; }
+      return { message: 'Password reset by admin successful' };
     }, BODY.adminReset),
   },
 
@@ -226,8 +347,9 @@ export const api = {
     ),
     create: endpoint('POST', '/students', ({ name, phone, language }) => {
       const s = { id: uid(), name, phone, language, classId: null };
+      s.admissionNumber = `ADM${String(s.id).padStart(3, '0')}`;
       db.students.unshift(s);
-      return s;
+      return { ...s, temporaryPassword: 'Temp1234' };
     }),
   },
 
@@ -464,7 +586,7 @@ export const api = {
     get: endpoint('GET', ({ id }) => `/events/${id}`, ({ id }) => db.events.find((e) => e.id === id)),
     // `photos` = array of local image URIs. With a real backend this is sent as multipart/form-data.
     create: async ({ name, date, summary, classIds, photos = [] }) => {
-      if (USE_MOCK) {
+      if (!isLive('/events')) {
         await wait();
         if (!name || !name.trim()) throw new Error('Enter the event name');
         const e = { id: uid(), name: name.trim(), date, summary: summary || '', classIds, photos };

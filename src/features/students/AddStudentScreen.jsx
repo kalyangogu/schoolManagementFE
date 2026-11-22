@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Screen, Card, TextField, Select, Button, Banner } from '../../components/ui';
+import { Screen, Card, TextField, Select, Button, Banner, useDialog } from '../../components/ui';
 import useAction from '../../hooks/useAction';
 import { api } from '../../services/api';
 import { isValidPhone } from '../../utils/format';
@@ -12,6 +12,7 @@ export default function AddStudentScreen({ navigation }) {
   const [language, setLanguage] = useState('English');
   const [errors, setErrors] = useState({});
   const [save, saving] = useAction(api.students.create, 'Student added');
+  const dialog = useDialog();
 
   const submit = async () => {
     const e = {};
@@ -19,8 +20,17 @@ export default function AddStudentScreen({ navigation }) {
     if (phone && !isValidPhone(phone)) e.phone = 'Enter a 10 digit number';
     setErrors(e);
     if (Object.keys(e).length) return;
-    const { ok } = await save({ name: name.trim(), phone, language });
-    if (ok) navigation.goBack();
+    const { ok, data } = await save({ name: name.trim(), phone, language });
+    if (ok) {
+      // The backend creates the student's login and returns a password ONCE: show it so it can be shared
+      if (data && data.temporaryPassword) {
+        await dialog.alert({
+          title: 'Student added',
+          message: `Admission number: ${data.admissionNumber}\nTemporary password: ${data.temporaryPassword}\n\nShare these with the student. The password is shown only once.`,
+        });
+      }
+      navigation.goBack();
+    }
   };
 
   return (

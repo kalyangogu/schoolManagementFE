@@ -44,6 +44,9 @@ export default function HomeScreen({ navigation }) {
               <Icon name="shield-account-outline" size={24} color={t.colors.primary} />
             </Pressable>
           ) : null}
+          <Pressable onPress={() => navigation.navigate('ChangePassword')} hitSlop={8} accessibilityLabel="Change password">
+            <Icon name="key-outline" size={24} color={t.colors.primary} />
+          </Pressable>
           <Pressable onPress={confirmLogout} hitSlop={8} accessibilityLabel="Log out">
             <Icon name="log-out-outline" size={24} color={t.colors.primary} />
           </Pressable>

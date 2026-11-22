@@ -17,6 +17,7 @@ import CircularsScreen from '../features/circulars/CircularsScreen';
 import HolidaySmsScreen from '../features/holiday/HolidaySmsScreen';
 import StaffAttendanceScreen from '../features/staffAttendance/StaffAttendanceScreen';
 import SecurityQuestionsScreen from '../features/auth/SecurityQuestionsScreen';
+import ChangePasswordScreen from '../features/auth/ChangePasswordScreen';
 import ExamsScreen from '../features/exams/ExamsScreen';
 import EventsScreen from '../features/events/EventsScreen';
 
@@ -49,6 +50,7 @@ export const EXTRA_SCREENS = [
   { name: 'ClassDetail', component: ClassDetailScreen },
   { name: 'AddStaff', component: AddStaffScreen },
   { name: 'SecurityQuestions', component: SecurityQuestionsScreen },
+  { name: 'ChangePassword', component: ChangePasswordScreen },
 ];
 
 export const modulesForRole = (role) => MODULES.filter((m) => m.roles.includes(role));
